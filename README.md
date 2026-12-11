@@ -3,6 +3,8 @@
 No Node, npm, npx, Go agent or build step. Linux and Windows.
 
 ## Linux (Debian/Ubuntu/RHEL family)
+    git clone https://github.com/malokuva-debug/NY0-Game-Panel.git
+    chmod +x install.sh
     sudo bash install.sh            # options: --dir /var/www/ny0-panel --port 80 --domain x --no-java --no-steam
 
 ## Windows (elevated PowerShell)
