@@ -12,6 +12,8 @@
 #   curl -fsSL .../install.sh | sudo bash -s -- --port 8080 --domain panel.example.com
 #   sudo bash install.sh [--dir /var/www/ny0-panel] [--port 80] [--domain panel.example.com] [--no-java] [--no-steam] [--no-db]
 #                        [--repo URL] [--branch NAME] [--src /opt/ny0-panel-src] [--no-update]
+#   --rebuild   skip the question and wipe an existing install (data, servers, database) before reinstalling
+#   --keep      skip the question and only update (answer "n")
 # --dir/--port/--domain are remembered in /etc/ny0-panel.env, so updating later needs no options.
 #
 # Supported: Debian 11/12/13, Ubuntu 20.04+, RHEL/Rocky/Alma/Fedora 8+.
@@ -27,6 +29,7 @@ REPO=https://github.com/malokuva-debug/NY0-Game-Panel.git
 BRANCH=""
 SRCDIR=/opt/ny0-panel-src
 UPDATE=1
+REBUILD=ask      # ask | yes | no
 SAVED=/etc/ny0-panel.env
 ARGS=("$@")
 # Defaults from the previous install (command-line options below still win)
@@ -44,8 +47,10 @@ while [ $# -gt 0 ]; do
     --branch) BRANCH="$2"; shift 2 ;;
     --src) SRCDIR="$2"; shift 2 ;;
     --no-update) UPDATE=0; shift ;;   # use the files next to this script, don't contact GitHub
+    --rebuild) REBUILD=yes; shift ;;
+    --keep|--update-only) REBUILD=no; shift ;;
     --no-db) DB=0; shift ;;   # skip installing MariaDB and creating the panel's database user
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
@@ -111,6 +116,53 @@ ok "$PRETTY_NAME ($ARCH), web user: $WEBUSER, service: $APACHE"
 if [ -f "$DIR/data/config.json" ] || [ -s "$DIR/data/panel.sqlite" ]; then MODE=update; ok "Existing installation found in $DIR - updating it (your data is kept)"
 else MODE=install; ok "No installation found - fresh install into $DIR"; fi
 [ "$ARCH" = x86_64 ] || warn "SteamCMD games need x86_64; they will not run on $ARCH"
+
+# ---------------------------------------------------------------------------
+# Existing install: update it (keep everything) or wipe it and rebuild from scratch?
+ask_yn() {   # ask_yn "question" default(y|n)  - reads from the terminal even when the script is piped from curl
+  local q="$1" def="$2" a hint="[y/N]"; [ "$def" = y ] && hint="[Y/n]"
+  if { : </dev/tty; } 2>/dev/null; then read -r -p "    $q $hint " a </dev/tty || a=""; else a=""; warn "No terminal to ask on - assuming '$def' (use --rebuild or --keep to choose)"; fi
+  a=${a:-$def}; [[ "$a" =~ ^[Yy] ]]
+}
+rebuild_wipe() {
+  [ -n "$DIR" ] && [ "$DIR" != / ] && [ -d "$DIR" ] || fail "Refusing to wipe '$DIR'"
+  systemctl stop ny0d >/dev/null 2>&1 || true
+  # Game servers keep running when the supervisor stops, so end anything whose working folder is inside data/servers
+  for sig in TERM KILL; do
+    for p in /proc/[0-9]*; do
+      c=$(readlink "$p/cwd" 2>/dev/null || true)
+      case "$c" in "$DIR/data/servers"|"$DIR/data/servers"/*) kill -$sig "${p#/proc/}" 2>/dev/null || true ;; esac
+    done
+    [ $sig = TERM ] && sleep 3
+  done
+  # Drop the database the installer created for the panel (a database you pointed the panel at yourself is never touched)
+  if [ -f "$DIR/data/config.json" ] && command -v php >/dev/null; then
+    IFS=$'\t' read -r drv dhost dname duser < <(php -r '$c=(json_decode(file_get_contents($argv[1]),true)["db"]??[]); echo ($c["driver"]??"sqlite"),"\t",($c["host"]??""),"\t",($c["name"]??""),"\t",($c["user"]??"");' "$DIR/data/config.json" 2>/dev/null || true) || true
+    if [ "${drv:-}" = mysql ]; then
+      DBC=$(command -v mariadb || command -v mysql || true)
+      if [ "$dname" = ny0_panel ] && [ "$duser" = ny0_panel ] && [[ "$dhost" =~ ^(127\.0\.0\.1|localhost|)$ ]] && [ -n "$DBC" ] \
+         && "$DBC" -uroot -e "DROP DATABASE IF EXISTS \`ny0_panel\`; DROP USER IF EXISTS 'ny0_panel'@'localhost'; DROP USER IF EXISTS 'ny0_panel'@'127.0.0.1'; FLUSH PRIVILEGES;" >/dev/null 2>&1; then
+        ok "Dropped database and user ny0_panel"
+      else warn "Database '$dname' on '${dhost:-local}' was not removed (not created by this installer, or not reachable) - the setup wizard can reuse or empty it"; fi
+    fi
+  fi
+  find "$DIR/data" -mindepth 1 ! -name .htaccess -delete 2>/dev/null || rm -rf "$DIR/data"
+  ok "Removed all previous data from $DIR/data"
+}
+if [ "$MODE" = update ]; then
+  NSRV=$(find "$DIR/data/servers" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l)
+  case "$REBUILD" in
+    yes) DO_REBUILD=1 ;;
+    no)  DO_REBUILD=0 ;;
+    *)   printf '\n    NY0 Panel is already installed in %s.\n' "$DIR"
+         printf '      n = update only: new code, services and settings are refreshed, everything you have is kept\n'
+         printf '      y = completely rebuild: DELETE all users, settings, database and the %s game server(s) with their files, then install from scratch\n\n' "$NSRV"
+         if ask_yn "Completely rebuild and delete everything?" n; then DO_REBUILD=1; else DO_REBUILD=0; fi ;;
+  esac
+  if [ "$DO_REBUILD" = 1 ]; then
+    step "Rebuilding from scratch"; rebuild_wipe; MODE=rebuild
+  else ok "Updating only - your data is kept"; fi
+fi
 
 # ---------------------------------------------------------------------------
 step "2/9 Installing Apache, PHP and tools"
@@ -331,7 +383,7 @@ printf 'DIR=%s\nPORT=%s\nDOMAIN=%s\n' "$DIR" "$PORT" "$DOMAIN" > "$SAVED"
 IP=$(hostname -I 2>/dev/null | awk '{print $1}')
 cat <<DONE
 
-  NY0 PANEL is $( [ "$MODE" = update ] && echo updated || echo installed ).
+  NY0 PANEL is $( case "$MODE" in update) echo updated ;; rebuild) echo "rebuilt from scratch" ;; *) echo installed ;; esac ).
   Open:     http://${IP:-your-server-ip}$( [ "$PORT" = 80 ] || echo ":$PORT" )/   (first visit opens the setup wizard)
 $( [ -n "$DBINFO" ] && printf '%s\n' "$DBINFO" )
 $( [ -n "$TOKEN" ] && printf '  Setup token: %s   (asked for in step 1; also in %s/data/setup.token)' "$TOKEN" "$DIR" )
