@@ -7,14 +7,16 @@
 
   Run in an elevated PowerShell from the unpacked folder:
     Set-ExecutionPolicy Bypass -Scope Process -Force
-    .\install.ps1 [-Dir C:\ny0-panel] [-Port 80] [-NoJava]
+    .\install.ps1 [-Dir C:\ny0-panel] [-Port 80] [-NoJava] [-Rebuild | -Keep]
 
   Supported: Windows 10/11, Windows Server 2019+ (x64).
 #>
 param(
   [string]$Dir = 'C:\ny0-panel',
   [int]$Port = 80,
-  [switch]$NoJava
+  [switch]$NoJava,
+  [switch]$Rebuild,   # wipe an existing install (data, servers, database) without asking
+  [switch]$Keep      # update only, without asking
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -32,6 +34,33 @@ $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIden
 if (-not $isAdmin) { Fail 'Run PowerShell as Administrator' }
 if (-not (Test-Path "$Src\public\index.php") -or -not (Test-Path "$Src\bin\ny0d.php")) { Fail 'Run this from the unpacked ny0-panel-php folder' }
 if (-not [Environment]::Is64BitOperatingSystem) { Fail '64-bit Windows is required' }
+
+
+# ---------------------------------------------------------------------------
+# Existing install: update it (keep everything) or wipe it and rebuild from scratch?
+$DataDir = Join-Path $Dir 'data'
+if ((Test-Path "$DataDir\config.json") -or (Test-Path "$DataDir\panel.sqlite")) {
+  $nsrv = @(Get-ChildItem "$DataDir\servers" -Directory -ErrorAction SilentlyContinue).Count
+  $doRebuild = $false
+  if ($Rebuild) { $doRebuild = $true }
+  elseif (-not $Keep) {
+    Write-Host "`n    NY0 Panel is already installed in $Dir." -ForegroundColor Cyan
+    Write-Host '      n = update only: new code and services, everything you have is kept'
+    Write-Host "      y = completely rebuild: DELETE all users, settings, the database and the $nsrv game server(s) with their files, then install from scratch`n"
+    $a = Read-Host '    Completely rebuild and delete everything? [y/N]'
+    $doRebuild = ($a -match '^[Yy]')
+  }
+  if ($doRebuild) {
+    Step 'Rebuilding from scratch'
+    Native { & sc.exe stop NY0Daemon 2>&1 | Out-Null }
+    Start-Sleep 2
+    # Game servers outlive the supervisor: end every process started from data\servers
+    Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith("$DataDir\servers", [StringComparison]::OrdinalIgnoreCase) } |
+      ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Get-ChildItem $DataDir -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne '.htaccess' } | Remove-Item -Recurse -Force -ErrorAction Stop
+    Ok "Removed all previous data from $DataDir"
+  } else { Ok 'Updating only - your data is kept' }
+}
 
 # ---------------------------------------------------------------------------
 Step '1/10 Chocolatey package manager'
